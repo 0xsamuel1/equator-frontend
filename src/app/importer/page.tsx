@@ -1,23 +1,120 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import Link from 'next/link';
+import { connectFreighter, formatAddress, formatCurrency } from '@/lib/stellar';
+import { getRfqSocket } from '@/lib/socket';
+
+interface Quote {
+  id: string;
+  rfqId: string;
+  deskAddress: string;
+  strikeRate: number;
+  premiumPercent: number;
+  deskMarginUsd: number;
+  status: 'PENDING' | 'ACCEPTED';
+}
+
+interface RFQItem {
+  id: string;
+  currencyPair: string;
+  notionalUsd: number;
+  maturityDays: number;
+  status: string;
+  quotes: Quote[];
+}
 
 export default function ImporterPortal() {
+  const [walletAddress, setWalletAddress] = useState<string | null>(null);
   const [currencyPair, setCurrencyPair] = useState('NGN/USD');
   const [notional, setNotional] = useState(100000);
   const [duration, setDuration] = useState(90);
 
+  const [rfqs, setRfqs] = useState<RFQItem[]>([]);
+  const [activeHedges, setActiveHedges] = useState<any[]>([]);
+
+  useEffect(() => {
+    const socket = getRfqSocket();
+
+    socket.on('quote_broadcast', (data: { rfq: RFQItem; quote: Quote }) => {
+      setRfqs((prev) =>
+        prev.map((item) => (item.id === data.rfq.id ? data.rfq : item))
+      );
+    });
+
+    socket.on('contract_matched', (data: { rfq: RFQItem; acceptedQuote: Quote }) => {
+      setRfqs((prev) => prev.filter((item) => item.id !== data.rfq.id));
+      setActiveHedges((prev) => [
+        ...prev,
+        {
+          id: `fwd_${Date.now()}`,
+          pair: data.rfq.currencyPair,
+          notional: data.rfq.notionalUsd,
+          strikeRate: data.acceptedQuote.strikeRate,
+          desk: data.acceptedQuote.deskAddress,
+          maturityDays: data.rfq.maturityDays,
+          status: 'Active (Funded)',
+        },
+      ]);
+    });
+
+    return () => {
+      socket.disconnect();
+    };
+  }, []);
+
+  const handleConnectWallet = async () => {
+    const pubKey = await connectFreighter();
+    if (pubKey) {
+      setWalletAddress(pubKey);
+    }
+  };
+
+  const handleBroadcastRfq = () => {
+    const socket = getRfqSocket();
+    const payload = {
+      importerAddress: walletAddress || 'GDF...IMPORTER_DEFAULT',
+      currencyPair,
+      notionalUsd: notional,
+      maturityDays: duration,
+    };
+
+    socket.emit('submit_rfq', payload, (res: any) => {
+      if (res?.rfq) {
+        setRfqs((prev) => [res.rfq, ...prev]);
+      }
+    });
+  };
+
+  const handleAcceptQuote = (rfqId: string, quoteId: string) => {
+    const socket = getRfqSocket();
+    socket.emit('accept_quote', { rfqId, quoteId });
+  };
+
   return (
-    <div className="min-h-screen p-8 max-w-5xl mx-auto space-y-8">
+    <div className="min-h-screen p-8 max-w-6xl mx-auto space-y-8">
       <div className="flex justify-between items-center border-b border-slate-800 pb-4">
         <div>
           <h1 className="text-3xl font-bold text-white">Corporate Importer Portal</h1>
           <p className="text-slate-400 text-sm">Request and manage B2B FX Forward Hedges</p>
         </div>
-        <Link href="/" className="text-slate-400 hover:text-white text-sm">
-          ← Back to Home
-        </Link>
+        <div className="flex items-center gap-4">
+          {walletAddress ? (
+            <div className="bg-slate-900 border border-slate-800 px-4 py-2 rounded-xl text-emerald-400 font-mono text-xs">
+              🟢 {formatAddress(walletAddress)}
+            </div>
+          ) : (
+            <button
+              onClick={handleConnectWallet}
+              className="bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold px-4 py-2 rounded-xl shadow-md transition-all"
+            >
+              Connect Freighter Wallet
+            </button>
+          )}
+          <Link href="/" className="text-slate-400 hover:text-white text-sm">
+            ← Home
+          </Link>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
@@ -70,6 +167,7 @@ export default function ImporterPortal() {
 
             <button
               type="button"
+              onClick={handleBroadcastRfq}
               className="w-full py-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold shadow-lg transition-all"
             >
               Broadcast RFQ to Desks
@@ -77,12 +175,89 @@ export default function ImporterPortal() {
           </div>
         </div>
 
-        <div className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800 space-y-4">
-          <h2 className="text-xl font-semibold text-white">Active Forward Contracts</h2>
-          <div className="text-slate-500 text-sm text-center py-12">
-            No active hedges found. Submit an RFQ above to lock in rates.
-          </div>
+        <div className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800 space-y-6">
+          <h2 className="text-xl font-semibold text-white">Live Quotes & Pending RFQs</h2>
+          {rfqs.length === 0 ? (
+            <div className="text-slate-500 text-sm text-center py-12 border border-dashed border-slate-800 rounded-xl">
+              No active RFQs broadcasted yet.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {rfqs.map((rfq) => (
+                <div key={rfq.id} className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3">
+                  <div className="flex justify-between items-center">
+                    <span className="font-semibold text-white">{rfq.currencyPair}</span>
+                    <span className="text-xs bg-sky-500/20 text-sky-400 px-2 py-1 rounded font-mono">
+                      {formatCurrency(rfq.notionalUsd)} ({rfq.maturityDays}d)
+                    </span>
+                  </div>
+
+                  {rfq.quotes.length === 0 ? (
+                    <p className="text-xs text-slate-500 italic">Waiting for OTC liquidity desks to quote rate...</p>
+                  ) : (
+                    <div className="space-y-2 pt-2 border-t border-slate-900">
+                      {rfq.quotes.map((quote) => (
+                        <div
+                          key={quote.id}
+                          className="flex justify-between items-center bg-slate-900 p-2.5 rounded-lg text-xs"
+                        >
+                          <div>
+                            <span className="text-slate-400">Desk: </span>
+                            <span className="text-white font-mono">{formatAddress(quote.deskAddress)}</span>
+                            <span className="mx-2 text-slate-600">|</span>
+                            <span className="text-emerald-400 font-bold">Rate: {quote.strikeRate}</span>
+                          </div>
+                          <button
+                            onClick={() => handleAcceptQuote(rfq.id, quote.id)}
+                            className="bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 rounded font-semibold transition-all"
+                          >
+                            Accept & Deposit
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
+      </div>
+
+      <div className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800 space-y-4">
+        <h2 className="text-xl font-semibold text-white">Active Forward Contracts</h2>
+        {activeHedges.length === 0 ? (
+          <div className="text-slate-500 text-sm text-center py-8">
+            No active on-chain hedges. Accept a desk quote above to deploy escrow.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm text-slate-400">
+              <thead className="bg-slate-950 text-slate-300 uppercase text-xs">
+                <tr>
+                  <th className="p-3">Contract ID</th>
+                  <th className="p-3">Pair</th>
+                  <th className="p-3">Notional</th>
+                  <th className="p-3">Strike Rate</th>
+                  <th className="p-3">Desk Address</th>
+                  <th className="p-3">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {activeHedges.map((hedge) => (
+                  <tr key={hedge.id} className="border-b border-slate-800/50">
+                    <td className="p-3 font-mono text-sky-400">{hedge.id}</td>
+                    <td className="p-3 font-semibold text-white">{hedge.pair}</td>
+                    <td className="p-3">{formatCurrency(hedge.notional)}</td>
+                    <td className="p-3 text-white font-mono">{hedge.strikeRate}</td>
+                    <td className="p-3 font-mono">{formatAddress(hedge.desk)}</td>
+                    <td className="p-3 text-emerald-400 font-semibold">{hedge.status}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   );
