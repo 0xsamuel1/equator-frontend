@@ -1,14 +1,32 @@
-import { Horizon } from '@stellar/stellar-sdk';
+import { isConnected, getPublicKey } from '@stellar/freighter-api';
 
-export const STELLAR_TESTNET_URL = 'https://horizon-testnet.stellar.org';
-export const server = new Horizon.Server(STELLAR_TESTNET_URL);
+export const STELLAR_TESTNET_PASSPHRASE = 'Test SDF Network ; October 2015';
+export const SOROBAN_RPC_URL = 'https://soroban-testnet.stellar.org';
 
-export async function fetchAccountBalance(publicKey: string) {
+export async function connectFreighter(): Promise<string | null> {
   try {
-    const account = await server.loadAccount(publicKey);
-    return account.balances;
+    const connected = await isConnected();
+    if (!connected) {
+      console.warn('Freighter wallet extension is not installed or detected.');
+      return null;
+    }
+    const pubKey = await getPublicKey();
+    return pubKey;
   } catch (error) {
-    console.error('Error loading Stellar account:', error);
-    return [];
+    console.error('Failed to connect to Freighter:', error);
+    return null;
   }
+}
+
+export function formatAddress(address: string): string {
+  if (!address) return '';
+  return `${address.substring(0, 4)}...${address.substring(address.length - 4)}`;
+}
+
+export function formatCurrency(amount: number): string {
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    maximumFractionDigits: 0,
+  }).format(amount);
 }
