@@ -16,8 +16,15 @@ export const USDC_DECIMALS = 7;
 /** Both counterparties post this fraction of the notional as initial margin. */
 export const MARGIN_RATIO = 0.1;
 
+/** FX rates are stored on-chain as fixed-point u128 with 4 decimal places (e.g. 1550.0000). */
+export const RATE_DECIMALS = 4;
+
 export function usdToTokenAmount(usd: number): bigint {
   return BigInt(Math.round(usd * 10 ** USDC_DECIMALS));
+}
+
+export function rateToFixedPoint(rate: number): bigint {
+  return BigInt(Math.round(rate * 10 ** RATE_DECIMALS));
 }
 
 function requiredEnv(name: string): string {
@@ -115,7 +122,7 @@ export async function createForwardOnChain(
     new Address(oracleAddress).toScVal(),
     nativeToScVal(params.currencyPair, { type: 'string' }),
     nativeToScVal(usdToTokenAmount(params.notionalUsd), { type: 'i128' }),
-    nativeToScVal(BigInt(Math.round(params.strikeRate)), { type: 'u128' }),
+    nativeToScVal(rateToFixedPoint(params.strikeRate), { type: 'u128' }),
     nativeToScVal(usdToTokenAmount(params.importerMarginUsd), { type: 'i128' }),
     nativeToScVal(maturityTimestamp, { type: 'u64' }),
   ];
