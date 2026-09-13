@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { connectFreighter, formatAddress, formatCurrency } from '@/lib/stellar';
 import { getRfqSocket } from '@/lib/socket';
+import { fundDeskMarginOnChain, MARGIN_RATIO } from '@/lib/escrow';
 
 interface RFQItem {
   id: string;
@@ -14,12 +15,36 @@ interface RFQItem {
   status: string;
 }
 
+interface AcceptedQuote {
+  id: string;
+  rfqId: string;
+  deskAddress: string;
+  strikeRate: number;
+  premiumPercent: number;
+  deskMarginUsd: number;
+}
+
+interface MatchedEscrow {
+  rfqId: string;
+  quoteId: string;
+  currencyPair: string;
+  notionalUsd: number;
+  strikeRate: number;
+  deskMarginUsd: number;
+  contractId: string | null;
+  creationTxHash: string | null;
+  status: 'AWAITING_ESCROW' | 'READY_TO_FUND' | 'FUNDING' | 'ACTIVE' | 'ERROR';
+  errorMessage?: string;
+  fundingTxHash?: string;
+}
+
 export default function DeskTerminal() {
   const [walletAddress, setWalletAddress] = useState<string | null>(null);
   const [rfqs, setRfqs] = useState<RFQItem[]>([]);
   const [selectedRfq, setSelectedRfq] = useState<RFQItem | null>(null);
   const [strikeRate, setStrikeRate] = useState<number>(1550);
   const [premiumPercent, setPremiumPercent] = useState<number>(2.5);
+  const [matchedEscrows, setMatchedEscrows] = useState<MatchedEscrow[]>([]);
 
   useEffect(() => {
     const socket = getRfqSocket();
@@ -34,10 +59,85 @@ export default function DeskTerminal() {
       setRfqs((prev) => [newRfq, ...prev]);
     });
 
+    socket.on('contract_matched', (data: { rfq: RFQItem; acceptedQuote: AcceptedQuote }) => {
+      setRfqs((prev) => prev.filter((item) => item.id !== data.rfq.id));
+      if (data.acceptedQuote.deskAddress !== walletAddress) return;
+
+      setMatchedEscrows((prev) => [
+        ...prev,
+        {
+          rfqId: data.rfq.id,
+          quoteId: data.acceptedQuote.id,
+          currencyPair: data.rfq.currencyPair,
+          notionalUsd: data.rfq.notionalUsd,
+          strikeRate: data.acceptedQuote.strikeRate,
+          deskMarginUsd: data.acceptedQuote.deskMarginUsd,
+          contractId: null,
+          creationTxHash: null,
+          status: 'AWAITING_ESCROW',
+        },
+      ]);
+    });
+
+    socket.on(
+      'escrow_created',
+      (data: { rfqId: string; quoteId: string; contractId: string; txHash: string }) => {
+        setMatchedEscrows((prev) =>
+          prev.map((escrow) =>
+            escrow.rfqId === data.rfqId && escrow.quoteId === data.quoteId
+              ? {
+                  ...escrow,
+                  contractId: data.contractId,
+                  creationTxHash: data.txHash,
+                  status: 'READY_TO_FUND',
+                }
+              : escrow,
+          ),
+        );
+      },
+    );
+
     return () => {
       socket.disconnect();
     };
-  }, []);
+  }, [walletAddress]);
+
+  const handleFundEscrow = async (escrow: MatchedEscrow) => {
+    if (!walletAddress || !escrow.contractId) return;
+
+    setMatchedEscrows((prev) =>
+      prev.map((e) =>
+        e.quoteId === escrow.quoteId ? { ...e, status: 'FUNDING', errorMessage: undefined } : e,
+      ),
+    );
+
+    try {
+      const { txHash } = await fundDeskMarginOnChain({
+        deskPublicKey: walletAddress,
+        contractId: escrow.contractId,
+        deskMarginUsd: escrow.deskMarginUsd,
+      });
+
+      setMatchedEscrows((prev) =>
+        prev.map((e) =>
+          e.quoteId === escrow.quoteId ? { ...e, status: 'ACTIVE', fundingTxHash: txHash } : e,
+        ),
+      );
+    } catch (error) {
+      console.error('Failed to fund escrow on-chain:', error);
+      setMatchedEscrows((prev) =>
+        prev.map((e) =>
+          e.quoteId === escrow.quoteId
+            ? {
+                ...e,
+                status: 'ERROR',
+                errorMessage: error instanceof Error ? error.message : 'Failed to fund escrow.',
+              }
+            : e,
+        ),
+      );
+    }
+  };
 
   const handleConnectWallet = async () => {
     const pubKey = await connectFreighter();
@@ -62,7 +162,7 @@ export default function DeskTerminal() {
       deskAddress: walletAddress || 'GCD...DESK_DEFAULT',
       strikeRate,
       premiumPercent,
-      deskMarginUsd: Math.round(selectedRfq.notionalUsd * 0.1),
+      deskMarginUsd: Math.round(selectedRfq.notionalUsd * MARGIN_RATIO),
     };
 
     socket.emit('submit_quote', payload, () => {
@@ -132,6 +232,65 @@ export default function DeskTerminal() {
                         className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-lg text-xs font-semibold shadow transition-all"
                       >
                         Quote Rate
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <div className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800 space-y-4">
+        <h2 className="text-xl font-semibold text-white">Matched Forwards — Escrow Funding</h2>
+        {matchedEscrows.length === 0 ? (
+          <div className="text-slate-500 text-sm text-center py-8">
+            No matched quotes yet. Once an importer accepts your quote, fund your margin here.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm text-slate-400">
+              <thead className="bg-slate-950 text-slate-300 uppercase text-xs">
+                <tr>
+                  <th className="p-3">Contract ID</th>
+                  <th className="p-3">Pair</th>
+                  <th className="p-3">Notional</th>
+                  <th className="p-3">Your Margin</th>
+                  <th className="p-3">Status</th>
+                  <th className="p-3 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {matchedEscrows.map((escrow) => (
+                  <tr key={escrow.quoteId} className="border-b border-slate-800/50">
+                    <td className="p-3 font-mono text-sky-400">{escrow.contractId ?? '—'}</td>
+                    <td className="p-3 font-semibold text-white">{escrow.currencyPair}</td>
+                    <td className="p-3">{formatCurrency(escrow.notionalUsd)}</td>
+                    <td className="p-3">{formatCurrency(escrow.deskMarginUsd)}</td>
+                    <td className="p-3">
+                      {escrow.status === 'ERROR' ? (
+                        <span className="text-red-400 font-semibold">{escrow.errorMessage}</span>
+                      ) : (
+                        <span className="text-emerald-400 font-semibold">
+                          {
+                            {
+                              AWAITING_ESCROW: 'Awaiting Importer Escrow',
+                              READY_TO_FUND: 'Ready to Fund',
+                              FUNDING: 'Depositing…',
+                              ACTIVE: 'Active (Funded)',
+                            }[escrow.status]
+                          }
+                        </span>
+                      )}
+                    </td>
+                    <td className="p-3 text-right">
+                      <button
+                        onClick={() => handleFundEscrow(escrow)}
+                        disabled={escrow.status !== 'READY_TO_FUND' && escrow.status !== 'ERROR'}
+                        className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:cursor-not-allowed text-white rounded-lg text-xs font-semibold shadow transition-all"
+                      >
+                        {escrow.status === 'ACTIVE' ? 'Funded' : 'Fund Escrow'}
                       </button>
                     </td>
                   </tr>

@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { connectFreighter, formatAddress, formatCurrency } from '@/lib/stellar';
 import { getRfqSocket } from '@/lib/socket';
+import { createForwardOnChain, MARGIN_RATIO } from '@/lib/escrow';
 
 interface Quote {
   id: string;
@@ -24,6 +25,17 @@ interface RFQItem {
   quotes: Quote[];
 }
 
+interface ActiveHedge {
+  id: string;
+  pair: string;
+  notional: number;
+  strikeRate: number;
+  desk: string;
+  maturityDays: number;
+  status: string;
+  txHash: string;
+}
+
 export default function ImporterPortal() {
   const [walletAddress, setWalletAddress] = useState<string | null>(null);
   const [currencyPair, setCurrencyPair] = useState('NGN/USD');
@@ -31,7 +43,9 @@ export default function ImporterPortal() {
   const [duration, setDuration] = useState(90);
 
   const [rfqs, setRfqs] = useState<RFQItem[]>([]);
-  const [activeHedges, setActiveHedges] = useState<any[]>([]);
+  const [activeHedges, setActiveHedges] = useState<ActiveHedge[]>([]);
+  const [pendingQuoteId, setPendingQuoteId] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
     const socket = getRfqSocket();
@@ -44,18 +58,6 @@ export default function ImporterPortal() {
 
     socket.on('contract_matched', (data: { rfq: RFQItem; acceptedQuote: Quote }) => {
       setRfqs((prev) => prev.filter((item) => item.id !== data.rfq.id));
-      setActiveHedges((prev) => [
-        ...prev,
-        {
-          id: `fwd_${Date.now()}`,
-          pair: data.rfq.currencyPair,
-          notional: data.rfq.notionalUsd,
-          strikeRate: data.acceptedQuote.strikeRate,
-          desk: data.acceptedQuote.deskAddress,
-          maturityDays: data.rfq.maturityDays,
-          status: 'Active (Funded)',
-        },
-      ]);
     });
 
     return () => {
@@ -86,9 +88,58 @@ export default function ImporterPortal() {
     });
   };
 
-  const handleAcceptQuote = (rfqId: string, quoteId: string) => {
+  const handleAcceptQuote = async (rfq: RFQItem, quote: Quote) => {
+    if (!walletAddress) {
+      setErrorMessage('Connect your Freighter wallet before accepting a quote.');
+      return;
+    }
+
+    setErrorMessage(null);
+    setPendingQuoteId(quote.id);
+
     const socket = getRfqSocket();
-    socket.emit('accept_quote', { rfqId, quoteId });
+    socket.emit('accept_quote', { rfqId: rfq.id, quoteId: quote.id });
+
+    try {
+      const importerMarginUsd = Math.round(rfq.notionalUsd * MARGIN_RATIO);
+      const { txHash, contractId } = await createForwardOnChain({
+        importerPublicKey: walletAddress,
+        currencyPair: rfq.currencyPair,
+        notionalUsd: rfq.notionalUsd,
+        strikeRate: quote.strikeRate,
+        importerMarginUsd,
+        maturityDays: rfq.maturityDays,
+      });
+
+      setActiveHedges((prev) => [
+        ...prev,
+        {
+          id: contractId,
+          pair: rfq.currencyPair,
+          notional: rfq.notionalUsd,
+          strikeRate: quote.strikeRate,
+          desk: quote.deskAddress,
+          maturityDays: rfq.maturityDays,
+          status: 'Escrow Created — Awaiting Desk Funding',
+          txHash,
+        },
+      ]);
+
+      socket.emit('escrow_created', {
+        rfqId: rfq.id,
+        quoteId: quote.id,
+        contractId,
+        txHash,
+        deskMarginUsd: quote.deskMarginUsd,
+      });
+    } catch (error) {
+      console.error('Failed to create on-chain escrow:', error);
+      setErrorMessage(
+        error instanceof Error ? error.message : 'Failed to create on-chain escrow.',
+      );
+    } finally {
+      setPendingQuoteId(null);
+    }
   };
 
   return (
@@ -116,6 +167,12 @@ export default function ImporterPortal() {
           </Link>
         </div>
       </div>
+
+      {errorMessage && (
+        <div className="bg-red-950/50 border border-red-900 text-red-400 text-sm px-4 py-3 rounded-xl">
+          {errorMessage}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
         <div className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800 space-y-6">
@@ -208,10 +265,11 @@ export default function ImporterPortal() {
                             <span className="text-emerald-400 font-bold">Rate: {quote.strikeRate}</span>
                           </div>
                           <button
-                            onClick={() => handleAcceptQuote(rfq.id, quote.id)}
-                            className="bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 rounded font-semibold transition-all"
+                            onClick={() => handleAcceptQuote(rfq, quote)}
+                            disabled={pendingQuoteId === quote.id}
+                            className="bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:cursor-wait text-white px-3 py-1.5 rounded font-semibold transition-all"
                           >
-                            Accept & Deposit
+                            {pendingQuoteId === quote.id ? 'Depositing…' : 'Accept & Deposit'}
                           </button>
                         </div>
                       ))}
@@ -241,6 +299,7 @@ export default function ImporterPortal() {
                   <th className="p-3">Strike Rate</th>
                   <th className="p-3">Desk Address</th>
                   <th className="p-3">Status</th>
+                  <th className="p-3">Tx Hash</th>
                 </tr>
               </thead>
               <tbody>
@@ -252,6 +311,7 @@ export default function ImporterPortal() {
                     <td className="p-3 text-white font-mono">{hedge.strikeRate}</td>
                     <td className="p-3 font-mono">{formatAddress(hedge.desk)}</td>
                     <td className="p-3 text-emerald-400 font-semibold">{hedge.status}</td>
+                    <td className="p-3 font-mono text-xs text-slate-500">{formatAddress(hedge.txHash)}</td>
                   </tr>
                 ))}
               </tbody>

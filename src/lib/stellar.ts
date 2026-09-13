@@ -1,6 +1,6 @@
 import { isConnected, getPublicKey } from '@stellar/freighter-api';
 
-export const STELLAR_TESTNET_PASSPHRASE = 'Test SDF Network ; October 2015';
+export const STELLAR_TESTNET_PASSPHRASE = 'Test SDF Network ; September 2015';
 export const SOROBAN_RPC_URL = 'https://soroban-testnet.stellar.org';
 
 export async function connectFreighter(): Promise<string | null> {
