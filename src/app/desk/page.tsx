@@ -3,7 +3,14 @@
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { connectFreighter, formatAddress, formatCurrency } from '@/lib/stellar';
-import { getRfqSocket } from '@/lib/socket';
+import { emitRfqEvent, getRfqSocket, useRfqSocketConnected } from '@/lib/socket';
+import {
+  PREMIUM_PERCENT_MAX,
+  STRIKE_RATE_MAX,
+  parseNumericInput,
+  validatePremiumPercent,
+  validateStrikeRate,
+} from '@/lib/validation';
 import { fundDeskMarginOnChain, MARGIN_RATIO } from '@/lib/escrow';
 
 interface RFQItem {
@@ -42,9 +49,17 @@ export default function DeskTerminal() {
   const [walletAddress, setWalletAddress] = useState<string | null>(null);
   const [rfqs, setRfqs] = useState<RFQItem[]>([]);
   const [selectedRfq, setSelectedRfq] = useState<RFQItem | null>(null);
-  const [strikeRate, setStrikeRate] = useState<number>(1550);
-  const [premiumPercent, setPremiumPercent] = useState<number>(2.5);
+  const [strikeRate, setStrikeRate] = useState<number | ''>(1550);
+  const [premiumPercent, setPremiumPercent] = useState<number | ''>(2.5);
   const [matchedEscrows, setMatchedEscrows] = useState<MatchedEscrow[]>([]);
+  const [quoteError, setQuoteError] = useState<string | null>(null);
+  const [isSubmittingQuote, setIsSubmittingQuote] = useState(false);
+  const socketConnected = useRfqSocketConnected();
+
+  const strikeRateError = validateStrikeRate(strikeRate);
+  const premiumError = validatePremiumPercent(premiumPercent);
+  const canSubmitQuote =
+    Boolean(walletAddress) && !strikeRateError && !premiumError && !isSubmittingQuote;
 
   useEffect(() => {
     const socket = getRfqSocket();
@@ -55,11 +70,11 @@ export default function DeskTerminal() {
       }
     });
 
-    socket.on('rfq_broadcast', (newRfq: RFQItem) => {
+    const onRfqBroadcast = (newRfq: RFQItem) => {
       setRfqs((prev) => [newRfq, ...prev]);
-    });
+    };
 
-    socket.on('contract_matched', (data: { rfq: RFQItem; acceptedQuote: AcceptedQuote }) => {
+    const onContractMatched = (data: { rfq: RFQItem; acceptedQuote: AcceptedQuote }) => {
       setRfqs((prev) => prev.filter((item) => item.id !== data.rfq.id));
       if (data.acceptedQuote.deskAddress !== walletAddress) return;
 
@@ -77,28 +92,31 @@ export default function DeskTerminal() {
           status: 'AWAITING_ESCROW',
         },
       ]);
-    });
+    };
 
-    socket.on(
-      'escrow_created',
-      (data: { rfqId: string; quoteId: string; contractId: string; txHash: string }) => {
-        setMatchedEscrows((prev) =>
-          prev.map((escrow) =>
-            escrow.rfqId === data.rfqId && escrow.quoteId === data.quoteId
-              ? {
-                  ...escrow,
-                  contractId: data.contractId,
-                  creationTxHash: data.txHash,
-                  status: 'READY_TO_FUND',
-                }
-              : escrow,
-          ),
-        );
-      },
-    );
+    const onEscrowCreated = (data: { rfqId: string; quoteId: string; contractId: string; txHash: string }) => {
+      setMatchedEscrows((prev) =>
+        prev.map((escrow) =>
+          escrow.rfqId === data.rfqId && escrow.quoteId === data.quoteId
+            ? {
+                ...escrow,
+                contractId: data.contractId,
+                creationTxHash: data.txHash,
+                status: 'READY_TO_FUND',
+              }
+            : escrow,
+        ),
+      );
+    };
+
+    socket.on('rfq_broadcast', onRfqBroadcast);
+    socket.on('contract_matched', onContractMatched);
+    socket.on('escrow_created', onEscrowCreated);
 
     return () => {
-      socket.disconnect();
+      socket.off('rfq_broadcast', onRfqBroadcast);
+      socket.off('contract_matched', onContractMatched);
+      socket.off('escrow_created', onEscrowCreated);
     };
   }, [walletAddress]);
 
@@ -147,28 +165,44 @@ export default function DeskTerminal() {
   };
 
   const handleOpenQuoteModal = (rfq: RFQItem) => {
+    setQuoteError(null);
     setSelectedRfq(rfq);
     if (rfq.currencyPair === 'NGN/USD') setStrikeRate(1550);
     else if (rfq.currencyPair === 'ARS/USD') setStrikeRate(950);
     else setStrikeRate(4000);
+    setPremiumPercent(2.5);
   };
 
-  const handleSubmitQuote = () => {
+  const closeQuoteModal = () => {
+    setSelectedRfq(null);
+    setQuoteError(null);
+  };
+
+  const handleSubmitQuote = async () => {
     if (!selectedRfq) return;
-    const socket = getRfqSocket();
+    if (!walletAddress) {
+      setQuoteError('Connect your desk wallet before submitting a quote.');
+      return;
+    }
+    if (strikeRateError || premiumError || strikeRate === '' || premiumPercent === '') return;
 
-    const payload = {
-      rfqId: selectedRfq.id,
-      deskAddress: walletAddress || 'GCD...DESK_DEFAULT',
-      strikeRate,
-      premiumPercent,
-      deskMarginUsd: Math.round(selectedRfq.notionalUsd * MARGIN_RATIO),
-    };
-
-    socket.emit('submit_quote', payload, () => {
-      setSelectedRfq(null);
+    setQuoteError(null);
+    setIsSubmittingQuote(true);
+    try {
+      await emitRfqEvent('submit_quote', {
+        rfqId: selectedRfq.id,
+        deskAddress: walletAddress,
+        strikeRate,
+        premiumPercent,
+        deskMarginUsd: Math.round(selectedRfq.notionalUsd * MARGIN_RATIO),
+      });
+      closeQuoteModal();
       alert(`Quote submitted for ${selectedRfq.currencyPair} at strike ${strikeRate}!`);
-    });
+    } catch (error) {
+      setQuoteError(error instanceof Error ? error.message : 'Failed to submit quote.');
+    } finally {
+      setIsSubmittingQuote(false);
+    }
   };
 
   return (
@@ -179,6 +213,12 @@ export default function DeskTerminal() {
           <p className="text-slate-400 text-sm">Quote RFQs and manage institutional liquidity</p>
         </div>
         <div className="flex items-center gap-4">
+          <span
+            className={`text-xs ${socketConnected ? 'text-emerald-400' : 'text-amber-400'}`}
+            role="status"
+          >
+            {socketConnected ? 'RFQ server connected' : 'Connecting to RFQ server…'}
+          </span>
           {walletAddress ? (
             <div className="bg-slate-900 border border-slate-800 px-4 py-2 rounded-xl text-sky-400 font-mono text-xs">
               🔵 Desk: {formatAddress(walletAddress)}
@@ -229,7 +269,9 @@ export default function DeskTerminal() {
                     <td className="p-3 text-right">
                       <button
                         onClick={() => handleOpenQuoteModal(rfq)}
-                        className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-lg text-xs font-semibold shadow transition-all"
+                        disabled={!walletAddress}
+                        title={walletAddress ? undefined : 'Connect your desk wallet to quote'}
+                        className="px-4 py-2 bg-sky-600 hover:bg-sky-500 disabled:bg-slate-700 disabled:text-slate-400 disabled:cursor-not-allowed text-white rounded-lg text-xs font-semibold shadow transition-all"
                       >
                         Quote Rate
                       </button>
@@ -307,7 +349,7 @@ export default function DeskTerminal() {
             <div className="flex justify-between items-center">
               <h3 className="text-lg font-bold text-white">Submit Quote for {selectedRfq.currencyPair}</h3>
               <button
-                onClick={() => setSelectedRfq(null)}
+                onClick={closeQuoteModal}
                 className="text-slate-400 hover:text-white"
               >
                 ✕
@@ -315,36 +357,72 @@ export default function DeskTerminal() {
             </div>
 
             <div className="space-y-4">
+              {quoteError && (
+                <div className="bg-red-950/50 border border-red-900 text-red-400 text-xs px-3 py-2 rounded-lg">
+                  {quoteError}
+                </div>
+              )}
               <div className="bg-slate-950 p-3 rounded-lg text-xs space-y-1 text-slate-400">
                 <div>Notional: <span className="text-white font-semibold">{formatCurrency(selectedRfq.notionalUsd)}</span></div>
                 <div>Tenor: <span className="text-white font-semibold">{selectedRfq.maturityDays} Days</span></div>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1">Quoted Strike Rate</label>
+                <label htmlFor="quote-strike" className="block text-xs font-medium text-slate-400 mb-1">
+                  Quoted Strike Rate
+                </label>
                 <input
+                  id="quote-strike"
                   type="number"
                   value={strikeRate}
-                  onChange={(e) => setStrikeRate(Number(e.target.value))}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg p-3 text-white focus:outline-none focus:border-sky-500"
+                  min={0.0001}
+                  max={STRIKE_RATE_MAX}
+                  step="any"
+                  required
+                  aria-invalid={Boolean(strikeRateError)}
+                  aria-describedby={strikeRateError ? 'quote-strike-error' : undefined}
+                  onChange={(e) => setStrikeRate(parseNumericInput(e.target.value))}
+                  className={`w-full bg-slate-950 border rounded-lg p-3 text-white focus:outline-none ${
+                    strikeRateError ? 'border-red-700 focus:border-red-500' : 'border-slate-800 focus:border-sky-500'
+                  }`}
                 />
+                {strikeRateError && (
+                  <p id="quote-strike-error" className="mt-1 text-xs text-red-400">
+                    {strikeRateError}
+                  </p>
+                )}
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1">Premium Fee (%)</label>
+                <label htmlFor="quote-premium" className="block text-xs font-medium text-slate-400 mb-1">
+                  Premium Fee (%)
+                </label>
                 <input
+                  id="quote-premium"
                   type="number"
-                  step="0.1"
                   value={premiumPercent}
-                  onChange={(e) => setPremiumPercent(Number(e.target.value))}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg p-3 text-white focus:outline-none focus:border-sky-500"
+                  min={0}
+                  max={PREMIUM_PERCENT_MAX}
+                  step="0.01"
+                  required
+                  aria-invalid={Boolean(premiumError)}
+                  aria-describedby={premiumError ? 'quote-premium-error' : undefined}
+                  onChange={(e) => setPremiumPercent(parseNumericInput(e.target.value))}
+                  className={`w-full bg-slate-950 border rounded-lg p-3 text-white focus:outline-none ${
+                    premiumError ? 'border-red-700 focus:border-red-500' : 'border-slate-800 focus:border-sky-500'
+                  }`}
                 />
+                {premiumError && (
+                  <p id="quote-premium-error" className="mt-1 text-xs text-red-400">
+                    {premiumError}
+                  </p>
+                )}
               </div>
 
               <div className="flex gap-3 pt-2">
                 <button
                   type="button"
-                  onClick={() => setSelectedRfq(null)}
+                  onClick={closeQuoteModal}
                   className="w-1/2 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium text-sm"
                 >
                   Cancel
@@ -352,9 +430,10 @@ export default function DeskTerminal() {
                 <button
                   type="button"
                   onClick={handleSubmitQuote}
-                  className="w-1/2 py-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold text-sm shadow-lg transition-all"
+                  disabled={!canSubmitQuote}
+                  className="w-1/2 py-3 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:bg-slate-700 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-semibold text-sm shadow-lg transition-all"
                 >
-                  Submit Quote
+                  {isSubmittingQuote ? 'Submitting…' : 'Submit Quote'}
                 </button>
               </div>
             </div>

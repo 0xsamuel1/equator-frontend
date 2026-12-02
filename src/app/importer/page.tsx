@@ -3,7 +3,14 @@
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { connectFreighter, formatAddress, formatCurrency } from '@/lib/stellar';
-import { getRfqSocket } from '@/lib/socket';
+import { emitRfqEvent, getRfqSocket, useRfqSocketConnected } from '@/lib/socket';
+import {
+  NOTIONAL_MAX_USD,
+  NOTIONAL_MIN_USD,
+  parseNumericInput,
+  validateMaturityDays,
+  validateNotional,
+} from '@/lib/validation';
 import { createForwardOnChain, MARGIN_RATIO } from '@/lib/escrow';
 
 interface Quote {
@@ -39,29 +46,39 @@ interface ActiveHedge {
 export default function ImporterPortal() {
   const [walletAddress, setWalletAddress] = useState<string | null>(null);
   const [currencyPair, setCurrencyPair] = useState('NGN/USD');
-  const [notional, setNotional] = useState(100000);
+  const [notional, setNotional] = useState<number | ''>(100000);
   const [duration, setDuration] = useState(90);
 
   const [rfqs, setRfqs] = useState<RFQItem[]>([]);
   const [activeHedges, setActiveHedges] = useState<ActiveHedge[]>([]);
   const [pendingQuoteId, setPendingQuoteId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [isBroadcasting, setIsBroadcasting] = useState(false);
+  const socketConnected = useRfqSocketConnected();
+
+  const notionalError = validateNotional(notional);
+  const rfqFormError = notionalError ?? validateMaturityDays(duration);
+  const canBroadcast = Boolean(walletAddress) && !rfqFormError && !isBroadcasting;
 
   useEffect(() => {
     const socket = getRfqSocket();
 
-    socket.on('quote_broadcast', (data: { rfq: RFQItem; quote: Quote }) => {
+    const onQuoteBroadcast = (data: { rfq: RFQItem; quote: Quote }) => {
       setRfqs((prev) =>
         prev.map((item) => (item.id === data.rfq.id ? data.rfq : item))
       );
-    });
+    };
 
-    socket.on('contract_matched', (data: { rfq: RFQItem; acceptedQuote: Quote }) => {
+    const onContractMatched = (data: { rfq: RFQItem; acceptedQuote: Quote }) => {
       setRfqs((prev) => prev.filter((item) => item.id !== data.rfq.id));
-    });
+    };
+
+    socket.on('quote_broadcast', onQuoteBroadcast);
+    socket.on('contract_matched', onContractMatched);
 
     return () => {
-      socket.disconnect();
+      socket.off('quote_broadcast', onQuoteBroadcast);
+      socket.off('contract_matched', onContractMatched);
     };
   }, []);
 
@@ -72,20 +89,29 @@ export default function ImporterPortal() {
     }
   };
 
-  const handleBroadcastRfq = () => {
-    const socket = getRfqSocket();
-    const payload = {
-      importerAddress: walletAddress || 'GDF...IMPORTER_DEFAULT',
-      currencyPair,
-      notionalUsd: notional,
-      maturityDays: duration,
-    };
+  const handleBroadcastRfq = async () => {
+    if (!walletAddress) {
+      setErrorMessage('Connect your Freighter wallet before broadcasting an RFQ.');
+      return;
+    }
+    if (rfqFormError || notional === '') return;
 
-    socket.emit('submit_rfq', payload, (res: any) => {
-      if (res?.rfq) {
-        setRfqs((prev) => [res.rfq, ...prev]);
-      }
-    });
+    setErrorMessage(null);
+    setIsBroadcasting(true);
+    try {
+      const res = await emitRfqEvent<{ rfq?: RFQItem }>('submit_rfq', {
+        importerAddress: walletAddress,
+        currencyPair,
+        notionalUsd: notional,
+        maturityDays: duration,
+      });
+      const newRfq = res.rfq;
+      if (newRfq) setRfqs((prev) => [newRfq, ...prev]);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Failed to broadcast RFQ.');
+    } finally {
+      setIsBroadcasting(false);
+    }
   };
 
   const handleAcceptQuote = async (rfq: RFQItem, quote: Quote) => {
@@ -150,6 +176,12 @@ export default function ImporterPortal() {
           <p className="text-slate-400 text-sm">Request and manage B2B FX Forward Hedges</p>
         </div>
         <div className="flex items-center gap-4">
+          <span
+            className={`text-xs ${socketConnected ? 'text-emerald-400' : 'text-amber-400'}`}
+            role="status"
+          >
+            {socketConnected ? 'RFQ server connected' : 'Connecting to RFQ server…'}
+          </span>
           {walletAddress ? (
             <div className="bg-slate-900 border border-slate-800 px-4 py-2 rounded-xl text-emerald-400 font-mono text-xs">
               🟢 {formatAddress(walletAddress)}
@@ -193,13 +225,33 @@ export default function ImporterPortal() {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-400 mb-1">Notional Amount (USDC)</label>
+              <label htmlFor="rfq-notional" className="block text-xs font-medium text-slate-400 mb-1">
+                Notional Amount (USDC)
+              </label>
               <input
+                id="rfq-notional"
                 type="number"
                 value={notional}
-                onChange={(e) => setNotional(Number(e.target.value))}
-                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-3 text-white focus:outline-none focus:border-sky-500"
+                min={NOTIONAL_MIN_USD}
+                max={NOTIONAL_MAX_USD}
+                step={1}
+                required
+                aria-invalid={Boolean(notionalError)}
+                aria-describedby={notionalError ? 'rfq-notional-error' : undefined}
+                onChange={(e) => setNotional(parseNumericInput(e.target.value))}
+                className={`w-full bg-slate-950 border rounded-lg p-3 text-white focus:outline-none ${
+                  notionalError ? 'border-red-700 focus:border-red-500' : 'border-slate-800 focus:border-sky-500'
+                }`}
               />
+              {notionalError ? (
+                <p id="rfq-notional-error" className="mt-1 text-xs text-red-400">
+                  {notionalError}
+                </p>
+              ) : (
+                notional !== '' && (
+                  <p className="mt-1 text-xs text-slate-500">{formatCurrency(notional)} USDC</p>
+                )
+              )}
             </div>
 
             <div>
@@ -225,10 +277,16 @@ export default function ImporterPortal() {
             <button
               type="button"
               onClick={handleBroadcastRfq}
-              className="w-full py-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold shadow-lg transition-all"
+              disabled={!canBroadcast}
+              className="w-full py-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:bg-slate-700 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-semibold shadow-lg transition-all"
             >
-              Broadcast RFQ to Desks
+              {isBroadcasting ? 'Broadcasting…' : 'Broadcast RFQ to Desks'}
             </button>
+            {!walletAddress && (
+              <p className="text-xs text-amber-400 text-center">
+                Connect your Freighter wallet to broadcast an RFQ.
+              </p>
+            )}
           </div>
         </div>
 
