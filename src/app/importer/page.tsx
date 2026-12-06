@@ -11,7 +11,15 @@ import {
   validateMaturityDays,
   validateNotional,
 } from '@/lib/validation';
-import { createForwardOnChain, MARGIN_RATIO } from '@/lib/escrow';
+import { createForwardOnChain, ForwardStatus, ForwardSummary, MARGIN_RATIO } from '@/lib/escrow';
+import {
+  ForwardActivatedEvent,
+  ForwardSettledEvent,
+  loadForwardsForAddress,
+  loadKnownContracts,
+  mergeByKey,
+  rememberContract,
+} from '@/lib/dashboard';
 
 interface Quote {
   id: string;
@@ -20,11 +28,12 @@ interface Quote {
   strikeRate: number;
   premiumPercent: number;
   deskMarginUsd: number;
-  status: 'PENDING' | 'ACCEPTED';
+  status: string;
 }
 
 interface RFQItem {
   id: string;
+  importerAddress: string;
   currencyPair: string;
   notionalUsd: number;
   maturityDays: number;
@@ -37,10 +46,36 @@ interface ActiveHedge {
   pair: string;
   notional: number;
   strikeRate: number;
-  desk: string;
-  maturityDays: number;
-  status: string;
-  txHash: string;
+  desk: string | null;
+  status: ForwardStatus;
+  txHash?: string;
+}
+
+const HEDGE_STATUS_LABELS: Record<ForwardStatus, string> = {
+  CREATED: 'Escrow Created — Awaiting Desk Funding',
+  FUNDED: 'Funded',
+  ACTIVE: 'Active',
+  SETTLED: 'Settled',
+  DEFAULTED: 'Defaulted',
+  CANCELLED: 'Cancelled',
+};
+
+/** RFQ states that still belong in the "pending" list. */
+const PENDING_RFQ_STATUSES = new Set(['OPEN', 'QUOTED']);
+
+/** An RFQ whose quote was accepted but whose on-chain escrow hasn't been created yet. */
+const isAwaitingEscrow = (rfq: RFQItem) => rfq.status === 'ACCEPTED';
+
+function toHedge(f: ForwardSummary): ActiveHedge {
+  return {
+    id: f.contractId,
+    pair: f.currencyPair,
+    notional: f.notionalUsd,
+    strikeRate: f.strikeRate,
+    desk: f.marketMaker,
+    status: f.status,
+    txHash: f.txHash,
+  };
 }
 
 export default function ImporterPortal() {
@@ -54,6 +89,8 @@ export default function ImporterPortal() {
   const [pendingQuoteId, setPendingQuoteId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isBroadcasting, setIsBroadcasting] = useState(false);
+  const [isLoadingRfqs, setIsLoadingRfqs] = useState(false);
+  const [isLoadingHedges, setIsLoadingHedges] = useState(false);
   const socketConnected = useRfqSocketConnected();
 
   const notionalError = validateNotional(notional);
@@ -62,6 +99,54 @@ export default function ImporterPortal() {
 
   useEffect(() => {
     if (walletAddress) identifyRfqSocket(walletAddress, 'IMPORTER');
+  }, [walletAddress]);
+
+  // Restore the dashboard after a refresh: this wallet's RFQs from the RFQ
+  // server, and its forwards read from Soroban.
+  useEffect(() => {
+    if (!walletAddress) return;
+    let cancelled = false;
+    setIsLoadingRfqs(true);
+    setIsLoadingHedges(true);
+
+    // Runs after the identify effect above, so the gateway returns every quote on our RFQs.
+    emitRfqEvent<RFQItem[]>('get_open_rfqs', {})
+      .then((all) => {
+        if (cancelled || !Array.isArray(all)) return;
+        const escrowedRfqIds = new Set(loadKnownContracts(walletAddress).map((c) => c.rfqId));
+        const mine = all.filter(
+          (r) =>
+            r.importerAddress === walletAddress &&
+            (PENDING_RFQ_STATUSES.has(r.status) ||
+              (isAwaitingEscrow(r) && !escrowedRfqIds.has(r.id))),
+        );
+        setRfqs((prev) => mergeByKey(mine, prev, (r) => r.id));
+      })
+      .catch((error) => {
+        console.error('Failed to load RFQs:', error);
+        if (!cancelled) setErrorMessage('Could not load your pending RFQs from the RFQ server.');
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingRfqs(false);
+      });
+
+    loadForwardsForAddress(walletAddress)
+      .then((forwards) => {
+        if (cancelled) return;
+        const hedges = forwards.filter((f) => f.importer === walletAddress).map(toHedge);
+        setActiveHedges((prev) => mergeByKey(hedges, prev, (h) => h.id));
+      })
+      .catch((error) => {
+        console.error('Failed to load forward contracts:', error);
+        if (!cancelled) setErrorMessage('Could not load your existing forward contracts.');
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingHedges(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [walletAddress]);
 
   useEffect(() => {
@@ -73,16 +158,40 @@ export default function ImporterPortal() {
       );
     };
 
+    // Keep the RFQ (now ACCEPTED) until its escrow is created, so a failed or
+    // abandoned deposit can be retried. It is removed once the escrow exists.
     const onContractMatched = (data: { rfq: RFQItem; acceptedQuote: Quote }) => {
-      setRfqs((prev) => prev.filter((item) => item.id !== data.rfq.id));
+      setRfqs((prev) => prev.map((item) => (item.id === data.rfq.id ? data.rfq : item)));
+    };
+
+    const onForwardActivated = (data: ForwardActivatedEvent) => {
+      setActiveHedges((prev) =>
+        prev.map<ActiveHedge>((h) =>
+          h.id === String(data.contractId)
+            ? { ...h, status: 'ACTIVE', desk: data.marketMaker }
+            : h,
+        ),
+      );
+    };
+
+    const onForwardSettled = (data: ForwardSettledEvent) => {
+      setActiveHedges((prev) =>
+        prev.map<ActiveHedge>((h) =>
+          h.id === String(data.contractId) ? { ...h, status: 'SETTLED' } : h,
+        ),
+      );
     };
 
     socket.on('quote_broadcast', onQuoteBroadcast);
     socket.on('contract_matched', onContractMatched);
+    socket.on('forward_activated', onForwardActivated);
+    socket.on('forward_settled', onForwardSettled);
 
     return () => {
       socket.off('quote_broadcast', onQuoteBroadcast);
       socket.off('contract_matched', onContractMatched);
+      socket.off('forward_activated', onForwardActivated);
+      socket.off('forward_settled', onForwardSettled);
     };
   }, []);
 
@@ -128,29 +237,37 @@ export default function ImporterPortal() {
     setPendingQuoteId(quote.id);
 
     const socket = getRfqSocket();
-    socket.emit('accept_quote', { rfqId: rfq.id, quoteId: quote.id });
+    // An already-accepted RFQ (restored after a refresh) only needs its escrow.
+    if (!isAwaitingEscrow(rfq)) {
+      socket.emit('accept_quote', { rfqId: rfq.id, quoteId: quote.id });
+    }
 
     try {
-      const importerMarginUsd = Math.round(rfq.notionalUsd * MARGIN_RATIO);
+      // The backend sends decimals as strings.
+      const notionalUsd = Number(rfq.notionalUsd);
+      const strikeRate = Number(quote.strikeRate);
+      const importerMarginUsd = Math.round(notionalUsd * MARGIN_RATIO);
       const { txHash, contractId } = await createForwardOnChain({
         importerPublicKey: walletAddress,
         currencyPair: rfq.currencyPair,
-        notionalUsd: rfq.notionalUsd,
-        strikeRate: quote.strikeRate,
+        notionalUsd,
+        strikeRate,
         importerMarginUsd,
         maturityDays: rfq.maturityDays,
       });
 
+      rememberContract(walletAddress, { contractId, rfqId: rfq.id, quoteId: quote.id, txHash });
+      setRfqs((prev) => prev.filter((item) => item.id !== rfq.id));
+
       setActiveHedges((prev) => [
-        ...prev,
+        ...prev.filter((h) => h.id !== contractId),
         {
           id: contractId,
           pair: rfq.currencyPair,
-          notional: rfq.notionalUsd,
-          strikeRate: quote.strikeRate,
+          notional: notionalUsd,
+          strikeRate,
           desk: quote.deskAddress,
-          maturityDays: rfq.maturityDays,
-          status: 'Escrow Created — Awaiting Desk Funding',
+          status: 'CREATED',
           txHash,
         },
       ]);
@@ -298,7 +415,7 @@ export default function ImporterPortal() {
           <h2 className="text-xl font-semibold text-white">Live Quotes & Pending RFQs</h2>
           {rfqs.length === 0 ? (
             <div className="text-slate-500 text-sm text-center py-12 border border-dashed border-slate-800 rounded-xl">
-              No active RFQs broadcasted yet.
+              {isLoadingRfqs ? 'Loading your RFQs…' : 'No active RFQs broadcasted yet.'}
             </div>
           ) : (
             <div className="space-y-4">
@@ -311,11 +428,18 @@ export default function ImporterPortal() {
                     </span>
                   </div>
 
+                  {isAwaitingEscrow(rfq) && (
+                    <p className="text-xs text-amber-400">
+                      Quote accepted — create the on-chain escrow to lock your margin.
+                    </p>
+                  )}
                   {rfq.quotes.length === 0 ? (
                     <p className="text-xs text-slate-500 italic">Waiting for OTC liquidity desks to quote rate...</p>
                   ) : (
                     <div className="space-y-2 pt-2 border-t border-slate-900">
-                      {rfq.quotes.map((quote) => (
+                      {rfq.quotes
+                        .filter((quote) => !isAwaitingEscrow(rfq) || quote.status === 'ACCEPTED')
+                        .map((quote) => (
                         <div
                           key={quote.id}
                           className="flex justify-between items-center bg-slate-900 p-2.5 rounded-lg text-xs"
@@ -331,7 +455,11 @@ export default function ImporterPortal() {
                             disabled={pendingQuoteId === quote.id}
                             className="bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:cursor-wait text-white px-3 py-1.5 rounded font-semibold transition-all"
                           >
-                            {pendingQuoteId === quote.id ? 'Depositing…' : 'Accept & Deposit'}
+                            {pendingQuoteId === quote.id
+                              ? 'Depositing…'
+                              : isAwaitingEscrow(rfq)
+                                ? 'Create Escrow'
+                                : 'Accept & Deposit'}
                           </button>
                         </div>
                       ))}
@@ -348,7 +476,9 @@ export default function ImporterPortal() {
         <h2 className="text-xl font-semibold text-white">Active Forward Contracts</h2>
         {activeHedges.length === 0 ? (
           <div className="text-slate-500 text-sm text-center py-8">
-            No active on-chain hedges. Accept a desk quote above to deploy escrow.
+            {isLoadingHedges
+              ? 'Loading your forward contracts from Soroban…'
+              : 'No active on-chain hedges. Accept a desk quote above to deploy escrow.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -371,9 +501,11 @@ export default function ImporterPortal() {
                     <td className="p-3 font-semibold text-white">{hedge.pair}</td>
                     <td className="p-3">{formatCurrency(hedge.notional)}</td>
                     <td className="p-3 text-white font-mono">{hedge.strikeRate}</td>
-                    <td className="p-3 font-mono">{formatAddress(hedge.desk)}</td>
-                    <td className="p-3 text-emerald-400 font-semibold">{hedge.status}</td>
-                    <td className="p-3 font-mono text-xs text-slate-500">{formatAddress(hedge.txHash)}</td>
+                    <td className="p-3 font-mono">{hedge.desk ? formatAddress(hedge.desk) : '—'}</td>
+                    <td className="p-3 text-emerald-400 font-semibold">{HEDGE_STATUS_LABELS[hedge.status] ?? hedge.status}</td>
+                    <td className="p-3 font-mono text-xs text-slate-500">
+                      {hedge.txHash ? formatAddress(hedge.txHash) : '—'}
+                    </td>
                   </tr>
                 ))}
               </tbody>
